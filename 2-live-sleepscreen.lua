@@ -49,6 +49,12 @@ local SYNC_LANG_PREFIXES = {}
 local SYNC_WEEK_START = 1
 local STATS_DB = "/mnt/us/koreader/settings/statistics.sqlite3"
 
+-- Certificates the server's chain must lead to. KOReader ships this bundle.
+local CA_FILE = "/mnt/us/koreader/data/ca-bundle.crt"
+
+-- Largest image accepted; a bigger response is dropped and the old image kept.
+local MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
 --------------------------------------------------------------- END CONFIG ---
 
 local Device = require("device")
@@ -83,6 +89,95 @@ local function authHeaders(token, extra)
     local headers = extra or {}
     if token then headers["X-Token"] = token end
     return headers
+end
+
+-- ---- verified HTTPS ----
+--
+-- LuaSec's https.lua defaults to verify = "none", so a network attacker could
+-- impersonate the server and collect the X-Token. Requests here go out only
+-- after the chain verifies against CA_FILE and the certificate names the host.
+-- The device's LuaSec has no checkhostname(), so the subjectAltName match is
+-- done here. Plain http:// is refused.
+
+local function hostMatches(pattern, host)
+    pattern, host = pattern:lower(), host:lower()
+    if pattern == host then return true end
+    -- a wildcard covers exactly one left-most label
+    local suffix = pattern:match("^%*(%..+)$")
+    if not suffix or #host <= #suffix then return false end
+    local label = host:sub(1, #host - #suffix)
+    return host:sub(-#suffix) == suffix and not label:find(".", 1, true)
+end
+
+local function certNamesHost(cert, host)
+    local ok, exts = pcall(cert.extensions, cert)
+    local san = ok and exts and exts["2.5.29.17"]
+    if not san or not san.dNSName then return false end
+    for _, name in ipairs(san.dNSName) do
+        if hostMatches(name, host) then return true end
+    end
+    return false
+end
+
+local function forwardMethods(conn)
+    for name, method in pairs(getmetatable(conn.sock).__index) do
+        if type(method) == "function" then
+            conn[name] = function(self, ...) return method(self.sock, ...) end
+        end
+    end
+end
+
+-- socket.http `create` function: TLS handshake and identity check in connect(),
+-- before a single request byte (with the token) is written.
+local function verifiedCreate()
+    local ssl = require("ssl")
+    local conn = { sock = socket.tcp() }
+    function conn:close() return self.sock:close() end
+    function conn:settimeout(t) return self.sock:settimeout(t) end
+    function conn:connect(host, port)
+        local ok, err = self.sock:connect(host, port)
+        if not ok then return nil, err end
+        local wrapped
+        wrapped, err = ssl.wrap(self.sock, {
+            mode = "client", protocol = "any", verify = "peer", cafile = CA_FILE,
+            options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
+        })
+        if not wrapped then return nil, err end
+        self.sock = wrapped
+        wrapped:sni(host)
+        wrapped:settimeout(10)
+        ok, err = wrapped:dohandshake()
+        if not ok then return nil, "TLS: " .. tostring(err) end
+        local cert = wrapped:getpeercertificate()
+        if not (cert and certNamesHost(cert, host)) then
+            return nil, "certificate does not name " .. host
+        end
+        forwardMethods(self)
+        return 1
+    end
+    return conn
+end
+
+-- http.request with verification; returns the status code, or nil and a reason.
+local function verifiedRequest(req)
+    if not req.url:match("^https://") then return nil, "refusing non-https URL" end
+    req.create = verifiedCreate
+    req.redirect = false
+    local ok, res, code = pcall(http.request, req)
+    if not ok then return nil, tostring(res) end
+    if not res then return nil, tostring(code) end
+    return code
+end
+
+-- File sink that gives up past MAX_IMAGE_BYTES.
+local function cappedFileSink(fh)
+    local received = 0
+    return function(chunk)
+        if chunk == nil then fh:close(); return 1 end
+        received = received + #chunk
+        if received > MAX_IMAGE_BYTES then return nil, "image too large" end
+        return fh:write(chunk) and 1 or nil
+    end
 end
 
 -- ---- optional reading statistics sync ----
@@ -140,12 +235,12 @@ local function syncReading(token)
     logger.info(LOG, "reading this week:", minutes, "min")
     if minutes <= 0 then return end
     socketutil:set_timeout(5, 10)
-    local code = socket.skip(1, http.request({
+    local code = verifiedRequest({
         url = SYNC_URL .. "?value=" .. minutes,
         method = "POST",
         headers = authHeaders(token, { ["Content-Length"] = "0" }),
         sink = ltn12.sink.null(),
-    }))
+    })
     socketutil:reset_timeout()
     logger.info(LOG, "reading sync:", tostring(code))
 end
@@ -158,20 +253,21 @@ local function fetchWallpaper(token)
     if not fh then return end
     -- tight timeouts: this can block the sleep-screen paint
     socketutil:set_timeout(5, 10)
-    local code = socket.skip(1, http.request({
+    local code, err = verifiedRequest({
         url = IMAGE_URL,
         method = "GET",
         headers = authHeaders(token),
-        sink = socketutil.file_sink(fh),
-    }))
+        sink = cappedFileSink(fh),
+    })
     socketutil:reset_timeout()
     if code == 200 then
+        pcall(function() fh:close() end)
         os.rename(tmp, TARGET)
         logger.info(LOG, "wallpaper updated")
     else
         pcall(function() fh:close() end) -- sink never closed it on early failure
         os.remove(tmp)
-        logger.info(LOG, "fetch failed:", tostring(code))
+        logger.info(LOG, "fetch failed:", tostring(code), err and tostring(err) or "")
     end
 end
 

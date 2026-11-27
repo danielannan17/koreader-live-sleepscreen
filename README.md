@@ -64,6 +64,16 @@ scope here (see the [Kindle Modding Wiki](https://kindlemodding.org)).
    - ⚙ → **Network**: leave *"Disable Wi-Fi connection when inactive"*
      **off**, turn *"Restore Wi-Fi connection on resume"* **on**.
 
+## Security
+
+Requests go out over verified HTTPS only: the server's certificate chain must
+verify against KOReader's CA bundle (`CA_FILE`) and its subjectAltName must
+name the host, checked before the `X-Token` header is sent. Plain `http://`
+URLs and redirects are refused, and an image over `MAX_IMAGE_BYTES` is dropped
+(the previous one stays). LuaSec's own default is to skip certificate checks,
+which would let anyone on the same network impersonate the server and collect
+the token.
+
 ## Your backend
 
 The `IMAGE_URL` endpoint contract: a plain `GET` (plus the optional
