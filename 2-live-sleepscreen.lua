@@ -15,8 +15,9 @@
 
 ------------------------------------------------------------------ CONFIG ----
 
--- The image to show. Rendered as-is; match your device's panel resolution
--- for best results (e.g. 1236x1648 for a Paperwhite 11).
+-- The image to show (https only). Rendered as-is; match your device's panel
+-- resolution for best results (e.g. 1236x1648 for a Paperwhite 11). This is
+-- the default; it can be changed on the device in the Live sleep screen menu.
 local IMAGE_URL = "https://example.com/status.png"
 
 -- Optional: file containing one line with a secret (no spaces); sent as
@@ -28,14 +29,13 @@ local TOKEN_FILE = nil -- e.g. "/mnt/us/live-sleepscreen.token"
 -- (Screen -> Sleep screen -> "custom image or cover", see README).
 local TARGET = "/mnt/us/koreader/wallpaper.png"
 
--- Scheduled wakeups fire at full hours within [WAKE_HOUR_MIN, WAKE_HOUR_MAX]
--- (device-local time). Outside the window the device sleeps undisturbed.
-local WAKE_HOUR_MIN = 7
-local WAKE_HOUR_MAX = 23
-
--- Flag files (create/delete at the USB root, no restart needed):
-local NOWAKE_FILE = "/mnt/us/live-sleepscreen.nowake" -- disables scheduled wakeups
-local FASTTEST_FILE = "/mnt/us/live-sleepscreen.fasttest" -- 5-minute wakes (testing!)
+-- Scheduled wakeups: set on the device under Settings -> Screen -> Sleep screen
+-- -> Live sleep screen (stored in KOReader's settings, no restart needed).
+-- These are the values until changed there. Wakes fall on the interval grid
+-- from midnight (e.g. :00 and :30 for 30 minutes), between `from`:00 and
+-- `to`:00 device-local time; outside that the device sleeps undisturbed.
+local WAKE_DEFAULTS = { enabled = true, interval = 60, from = 7, to = 23 }
+local WAKE_INTERVALS = { 15, 30, 60, 120, 180 } -- minutes, as offered in the menu
 
 -- Optional: report weekly reading minutes (from KOReader's statistics plugin)
 -- to a webhook before each fetch. POSTs to SYNC_URL .. "?value=<minutes>"
@@ -73,6 +73,23 @@ local logger = require("logger")
 
 local Screen = Device.screen
 local LOG = "live-sleepscreen:"
+
+-- Values set from the menu, kept in KOReader's settings; the CONFIG block
+-- supplies them until they are changed there.
+local SETTINGS_KEY = "live_sleepscreen"
+
+local function setting(name)
+    local saved = G_reader_settings:readSetting(SETTINGS_KEY) or {}
+    if saved[name] ~= nil then return saved[name] end
+    if name == "url" then return IMAGE_URL end
+    return WAKE_DEFAULTS[name]
+end
+
+local function saveSetting(name, value)
+    local saved = G_reader_settings:readSetting(SETTINGS_KEY) or {}
+    saved[name] = value
+    G_reader_settings:saveSetting(SETTINGS_KEY, saved)
+end
 
 local function readToken()
     if not TOKEN_FILE then return nil end
@@ -254,7 +271,7 @@ local function fetchWallpaper(token)
     -- tight timeouts: this can block the sleep-screen paint
     socketutil:set_timeout(5, 10)
     local code, err = verifiedRequest({
-        url = IMAGE_URL,
+        url = setting("url"),
         method = "GET",
         headers = authHeaders(token),
         sink = cappedFileSink(fh),
@@ -322,25 +339,25 @@ end
 local overlay -- widget shown over the sleep screen after an RTC refresh
 local wakeupCallback -- forward declaration: identity doubles as the cancel handle
 
--- Seconds until the next full hour whose hour lies in [WAKE_HOUR_MIN,
--- WAKE_HOUR_MAX] (device-local); outside the window -> WAKE_HOUR_MIN:00 next morning.
-local function nextWakeSeconds()
-    if lfs.attributes(FASTTEST_FILE, "mode") == "file" then
-        return 300
-    end
-    local now = os.time()
+-- Seconds from `now` until the next wake: from:00, then every interval after
+-- it, up to and including to:00; past that -> from:00 the next day.
+local function nextWakeSeconds(now)
+    now = now or os.time()
+    local step = setting("interval") * 60
     local t = os.date("*t", now)
-    local target = os.time({ year = t.year, month = t.month, day = t.day, hour = t.hour + 1, min = 0, sec = 0 })
-    -- the alarm must still be in the future when powerd commits it ~10 s into
-    -- the suspend sequence; too close -> skip to the following hour
-    if target - now < 120 then
-        target = target + 3600
+    local function todayAt(hour)
+        return os.time({ year = t.year, month = t.month, day = t.day, hour = hour, min = 0, sec = 0 })
     end
-    local tt = os.date("*t", target)
-    if tt.hour < WAKE_HOUR_MIN or tt.hour > WAKE_HOUR_MAX then
-        local day = tt.day
-        if tt.hour > WAKE_HOUR_MAX then day = day + 1 end
-        target = os.time({ year = tt.year, month = tt.month, day = day, hour = WAKE_HOUR_MIN, min = 0, sec = 0 })
+    local first, last = todayAt(setting("from")), todayAt(setting("to"))
+    -- the alarm must still be in the future when powerd commits it ~10 s into
+    -- the suspend sequence, so the wake is at least 120 s out
+    local earliest = now + 120
+    local target = first
+    if earliest > first then
+        target = first + math.ceil((earliest - first) / step) * step
+    end
+    if target > last then
+        target = os.time({ year = t.year, month = t.month, day = t.day + 1, hour = setting("from"), min = 0, sec = 0 })
     end
     return target - now
 end
@@ -350,10 +367,10 @@ local function scheduleWakeup()
         logger.info(LOG, "no wakeup_mgr on this device, scheduled refresh disabled")
         return
     end
-    -- drop any alarm armed before the flag appeared, then honour the flag
+    -- drop any alarm armed before the setting changed, then honour it
     Device.wakeup_mgr:removeTasks(nil, wakeupCallback)
-    if lfs.attributes(NOWAKE_FILE, "mode") == "file" then
-        logger.info(LOG, "nowake flag present, scheduled refresh disabled")
+    if not setting("enabled") then
+        logger.info(LOG, "refresh while asleep is off")
         return
     end
     local secs = nextWakeSeconds()
@@ -511,8 +528,8 @@ end
 wakeupCallback = function()
     local ok, err = pcall(function()
         logger.info(LOG, "RTC wake cycle")
-        if lfs.attributes(NOWAKE_FILE, "mode") == "file" then
-            logger.info(LOG, "nowake flag present, not rescheduling")
+        if not setting("enabled") then
+            logger.info(LOG, "refresh while asleep is off, not rescheduling")
             return
         end
         wifi_tries = 0
@@ -595,6 +612,117 @@ if Device:isKindle() and input_mod and input_mod.waitForEvent and not input_mod.
     input_mod.waitForEvent = function(...)
         return handle(orig_wait(...))
     end
+end
+
+-- ---- menu: Settings -> Screen -> Sleep screen -> Live sleep screen ----
+
+local function intervalText(minutes)
+    if minutes < 60 then return minutes .. " min" end
+    local hours = minutes / 60
+    return hours == 1 and "1 hour" or hours .. " hours"
+end
+
+local function wakeEnabled() return setting("enabled") end
+
+local function liveSleepscreenMenu()
+    local interval_items = {}
+    for _, minutes in ipairs(WAKE_INTERVALS) do
+        table.insert(interval_items, {
+            text = intervalText(minutes),
+            radio = true,
+            checked_func = function() return setting("interval") == minutes end,
+            callback = function() saveSetting("interval", minutes) end,
+        })
+    end
+    return {
+        text = "Live sleep screen",
+        sub_item_table = {
+            {
+                text_func = function() return "Image address: " .. setting("url") end,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+                    local InputDialog = require("ui/widget/inputdialog")
+                    local dialog
+                    dialog = InputDialog:new({
+                        title = "Image address",
+                        input = setting("url"),
+                        input_hint = "https://…",
+                        description = "Must start with https://. Fetched at every sleep and scheduled wake.",
+                        buttons = { {
+                            { text = "Cancel", id = "close", callback = function() UIManager:close(dialog) end },
+                            {
+                                text = "Save",
+                                is_enter_default = true,
+                                callback = function()
+                                    local url = dialog:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
+                                    if not url:match("^https://[^/%s]+") then
+                                        local InfoMessage = require("ui/widget/infomessage")
+                                        UIManager:show(InfoMessage:new({ text = "The address must start with https://" }))
+                                        return
+                                    end
+                                    saveSetting("url", url)
+                                    UIManager:close(dialog)
+                                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                                end,
+                            },
+                        } },
+                    })
+                    UIManager:show(dialog)
+                    dialog:onShowKeyboard()
+                end,
+                separator = true,
+            },
+            {
+                text = "Refresh while asleep",
+                help_text = "The image is fetched at every sleep regardless. This adds scheduled wakes to fetch it while the device sleeps.",
+                checked_func = wakeEnabled,
+                callback = function() saveSetting("enabled", not setting("enabled")) end,
+            },
+            {
+                text_func = function() return "Every: " .. intervalText(setting("interval")) end,
+                enabled_func = wakeEnabled,
+                sub_item_table = interval_items,
+            },
+            {
+                text_func = function()
+                    return string.format("Between: %02d:00 and %02d:00", setting("from"), setting("to"))
+                end,
+                enabled_func = wakeEnabled,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+                    local DoubleSpinWidget = require("ui/widget/doublespinwidget")
+                    UIManager:show(DoubleSpinWidget:new({
+                        title_text = "Refresh while asleep between",
+                        info_text = "Hours, device time.",
+                        left_text = "From", left_min = 0, left_max = 23, left_value = setting("from"),
+                        right_text = "To", right_min = 0, right_max = 23, right_value = setting("to"),
+                        left_default = WAKE_DEFAULTS.from, right_default = WAKE_DEFAULTS.to,
+                        callback = function(from, to)
+                            if to < from then from, to = to, from end
+                            saveSetting("from", from)
+                            saveSetting("to", to)
+                            if touchmenu_instance then touchmenu_instance:updateItems() end
+                        end,
+                    }))
+                end,
+            },
+        },
+    }
+end
+
+-- Both the reader and the file manager build the Sleep screen submenu fresh
+-- (screensaver_menu.lua) just before sorting the menu; append to it there.
+local MenuSorter = require("ui/menusorter")
+local orig_mergeAndSort = MenuSorter.mergeAndSort
+MenuSorter.mergeAndSort = function(self, config_prefix, item_table, ...)
+    local screensaver = item_table and item_table.screensaver
+    if (config_prefix == "reader" or config_prefix == "filemanager")
+        and screensaver and type(screensaver.sub_item_table) == "table" then
+        local items = screensaver.sub_item_table
+        if #items > 0 then items[#items].separator = true end
+        pcall(function() table.insert(items, liveSleepscreenMenu()) end)
+    end
+    return orig_mergeAndSort(self, config_prefix, item_table, ...)
 end
 
 -- ---- hooks ----

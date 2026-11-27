@@ -5,8 +5,9 @@ screen up to date from a web endpoint — a dashboard, weather image, status
 board, anything you can serve as a PNG. The image is refreshed
 
 - **every time the device suspends** (you always fall asleep to current data), and
-- **on scheduled hourly RTC wakeups** while the device sleeps (configurable
-  daytime window), so the sleep screen stays current even when untouched.
+- **on scheduled RTC wakeups** while the device sleeps (hourly by default,
+  within a daytime window; both set from KOReader's menu), so the sleep
+  screen stays current even when untouched.
 
 Runs on jailbroken Kindles with KOReader on the **stock framework** — no
 `framework stop`, no replacement launcher, reading is never interrupted.
@@ -96,16 +97,21 @@ Three recipes, from simple to fancy:
    (resvg compiles to WASM and runs fine in a Worker; grayscale output
    keeps e-ink happy). That's the habit-tracker setup described above.
 
-### Runtime switches (flag files, no restart needed)
+### Settings menu (no restart needed)
 
-Empty files at the USB root — the top-level folder you see when the Kindle
-is plugged in over USB, which is `/mnt/us/` on the device. Create them with
-`touch` or an empty text file (watch out for editors appending `.txt`):
+⚙ → **Screen** → **Sleep screen** → **Live sleep screen**:
 
-| file (at USB root = `/mnt/us/`) | effect |
+| item | effect |
 |---|---|
-| `live-sleepscreen.nowake` | disable scheduled wakeups entirely (suspend refresh stays) |
-| `live-sleepscreen.fasttest` | wake every 5 minutes, **ignoring the hour window** — testing only, battery hog, don't forget to delete it |
+| **Image address** | the https URL to fetch; starts as `IMAGE_URL` from the CONFIG block |
+| **Refresh while asleep** | on/off for scheduled wakes (the refresh at each suspend always runs) |
+| **Every** | 15 min, 30 min, 1 hour (default), 2 hours or 3 hours |
+| **Between** | the hours wakes may happen in, device-local; default 07:00 to 23:00. Wakes fall on the start hour and every interval after it, up to and including the end hour. |
+
+Values are kept in KOReader's settings (`live_sleepscreen`) and apply from the
+next suspend. `IMAGE_URL` and `WAKE_DEFAULTS` in the CONFIG block hold the
+values used until they are changed in the menu. The token stays in
+`TOKEN_FILE`, so it is never shown on screen.
 
 ### Optional: reading-minutes webhook
 
@@ -212,9 +218,8 @@ not re-arm — a bug can never keep the device awake.
 Each scheduled refresh costs a resume + Wi-Fi association + HTTPS fetch
 (~10 s awake). Hourly daytime wakes also keep resetting the newer devices'
 suspend-to-hibernate timer, so expect noticeably higher drain than stock
-sleep — shrink the wake window (`WAKE_HOUR_MIN`/`MAX`, default 7 and 23,
-i.e. wakes at 07:00 through 23:00) or create the `nowake` flag if that
-bothers you. Overnight the device hibernates normally.
+sleep — lengthen the interval, shrink the window, or turn off **Refresh
+while asleep** in the menu if that bothers you. Overnight the device hibernates normally.
 
 ### Reliability
 
@@ -225,15 +230,15 @@ case matched KOReader's open
 [#14453](https://github.com/koreader/koreader/issues/14453), one was the
 dead power-event helper the patch now revives, one left no trace in
 `crash.log`). Repeated power presses or a 40 s power-button hold recover
-it. If you'd rather never see that, create the `nowake` flag: the
+it. If you'd rather never see that, turn off **Refresh while asleep**: the
 refresh at suspend keeps working, so waking and re-sleeping the device
 once is enough to get a fresh image.
 
 ## Troubleshooting
 
-Quick verification: create the `fasttest` flag, sleep the device on Wi-Fi,
-wait ~6 minutes, and watch the screen update by itself — then delete the
-flag.
+Quick verification: set **Every** to 15 min, sleep the device on Wi-Fi,
+wait for the next quarter hour, and watch the screen update by itself — then
+set it back.
 
 Everything logs to `koreader/crash.log` (`/mnt/us/koreader/crash.log` on
 the device) with the `live-sleepscreen:` prefix. A healthy scheduled cycle
@@ -250,8 +255,8 @@ live-sleepscreen: wallpaper updated
 live-sleepscreen: next scheduled refresh in 3555 s
 ```
 
-- No `next scheduled refresh` line at suspend → check for the `nowake`
-  flag, or a Special Offers device (`no wakeup_mgr`).
+- No `next scheduled refresh` line at suspend → check **Refresh while
+  asleep** is on, or a Special Offers device (`no wakeup_mgr`).
 - `no known ESSID` → the patch learns your network name at the first
   suspend that happens while connected; sleep the device once on Wi-Fi.
 - Broken patch bricking startup → create `koreader/patches/.patches_disabled`
